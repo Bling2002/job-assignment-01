@@ -22,9 +22,10 @@ def create_app(
     database_path: str = "data/telemetry.db",
     repository: TelemetryRepository | None = None,
     now: Callable[[], datetime] | None = None,
+    websocket_queue_size: int = 64,
 ) -> FastAPI:
     store = repository or TelemetryStore(database_path)
-    hub = RealtimeHub()
+    hub = RealtimeHub(max_queue_size=websocket_queue_size)
     service = TelemetryService(store, hub, now=now)
 
     @asynccontextmanager
