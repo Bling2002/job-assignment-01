@@ -6,6 +6,8 @@ const errorBox = document.querySelector('#error');
 let stopped = false;
 let retryTimer;
 let socket;
+let snapshotLoading = false;
+let bufferedUpdates = [];
 
 function stateKey(state) {
   return `${state.deviceId}:${state.metric}`;
@@ -54,6 +56,22 @@ function setError(message) {
   errorBox.classList.toggle('hidden', !message);
 }
 
+function isNewer(candidate, current) {
+  return (
+    !current ||
+    candidate.generation > current.generation ||
+    (candidate.generation === current.generation &&
+      candidate.sequence > current.sequence)
+  );
+}
+
+function applyState(state) {
+  const key = stateKey(state);
+  if (isNewer(state, states.get(key))) {
+    states.set(key, state);
+  }
+}
+
 async function loadSnapshot() {
   const response = await fetch('/api/devices');
   if (!response.ok) {
@@ -63,9 +81,28 @@ async function loadSnapshot() {
   const body = await response.json();
   states.clear();
   for (const state of body.devices) {
-    states.set(stateKey(state), state);
+    applyState(state);
   }
   render();
+}
+
+async function resyncSnapshot() {
+  snapshotLoading = true;
+  bufferedUpdates = [];
+  try {
+    await loadSnapshot();
+    setError('');
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    const pending = bufferedUpdates;
+    bufferedUpdates = [];
+    snapshotLoading = false;
+    for (const state of pending) {
+      applyState(state);
+    }
+    render();
+  }
 }
 
 function connect() {
@@ -75,7 +112,7 @@ function connect() {
   socket.addEventListener('open', () => {
     status.textContent = 'Realtime connected';
     status.className = 'status online';
-    setError('');
+    void resyncSnapshot();
   });
 
   socket.addEventListener('message', (event) => {
@@ -83,7 +120,11 @@ function connect() {
     if (message.type !== 'device.state.changed') {
       return;
     }
-    states.set(stateKey(message.data), message.data);
+    if (snapshotLoading) {
+      bufferedUpdates.push(message.data);
+      return;
+    }
+    applyState(message.data);
     render();
   });
 
@@ -100,8 +141,9 @@ function connect() {
   });
 }
 
-loadSnapshot().catch((error) => setError(error.message));
-connect();
+loadSnapshot()
+  .catch((error) => setError(error.message))
+  .finally(connect);
 
 window.addEventListener('beforeunload', () => {
   stopped = true;
