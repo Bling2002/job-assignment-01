@@ -20,8 +20,6 @@ from telemetry_gateway.models import (
 class TelemetryRepository(Protocol):
     def register_boot(self, event: BootRegistrationInput) -> BootRegistrationResult: ...
 
-    def preview_state(self, event: TelemetryInput, received_at: str) -> DeviceState: ...
-
     def ingest(self, event: TelemetryInput, received_at: str) -> IngestResult: ...
 
     def list_current_states(self) -> list[DeviceState]: ...
@@ -93,28 +91,22 @@ class TelemetryStore:
             created=True,
         )
 
-    def preview_state(self, event: TelemetryInput, received_at: str) -> DeviceState:
-        with self._lock:
-            boot = self._get_boot(event.deviceId, event.bootId)
-        if boot is None:
-            raise UnknownBootError()
-        return self._make_state(event, int(boot["generation"]), received_at)
-
     def ingest(self, event: TelemetryInput, received_at: str) -> IngestResult:
         with self._lock:
-            boot = self._get_boot(event.deviceId, event.bootId)
-            if boot is None:
-                raise UnknownBootError()
-            generation = int(boot["generation"])
-
             self._connection.execute("BEGIN IMMEDIATE")
             try:
+                boot = self._get_boot(event.deviceId, event.bootId)
+                if boot is None:
+                    raise UnknownBootError()
+                generation = int(boot["generation"])
+
                 insert = self._connection.execute(
                     """
-                    INSERT OR IGNORE INTO telemetry_events
+                    INSERT INTO telemetry_events
                         (device_id, boot_id, generation, sequence, device_time,
                          received_at, metric, value)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(device_id, boot_id, sequence) DO NOTHING
                     """,
                     (
                         event.deviceId,
@@ -145,7 +137,11 @@ class TelemetryStore:
                         device_time = excluded.device_time,
                         received_at = excluded.received_at,
                         value = excluded.value
-                    WHERE excluded.device_time > current_state.device_time
+                    WHERE excluded.generation > current_state.generation
+                       OR (
+                            excluded.generation = current_state.generation
+                            AND excluded.sequence > current_state.sequence
+                       )
                     """,
                     (
                         event.deviceId,

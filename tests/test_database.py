@@ -1,4 +1,7 @@
+import sqlite3
+
 from telemetry_gateway.database import TelemetryStore
+from telemetry_gateway.migrations import migration_001
 from telemetry_gateway.models import BootRegistrationInput, TelemetryInput
 
 
@@ -77,5 +80,136 @@ def test_repeated_event_from_same_boot_is_a_duplicate() -> None:
             "currentChanged": False,
         }
         assert len(store.list_events(10)) == 1
+    finally:
+        store.close()
+
+
+def test_same_sequence_from_separate_boots_is_distinct() -> None:
+    store = TelemetryStore(":memory:")
+    try:
+        store.register_boot(BootRegistrationInput(deviceId="device-01", bootId="boot-a"))
+        first = store.ingest(telemetry(), "2026-08-12T09:00:01+00:00")
+
+        second_boot = store.register_boot(
+            BootRegistrationInput(deviceId="device-01", bootId="boot-b")
+        )
+        second = store.ingest(
+            telemetry(bootId="boot-b", value=22.5),
+            "2026-08-12T09:01:01+00:00",
+        )
+
+        assert second_boot.generation == 2
+        assert first.duplicate is False
+        assert second.duplicate is False
+        assert len(store.list_events(10)) == 2
+        assert store.list_current_states()[0].boot_id == "boot-b"
+    finally:
+        store.close()
+
+
+def test_sequence_not_device_time_orders_events_within_a_boot() -> None:
+    store = TelemetryStore(":memory:")
+    try:
+        store.register_boot(BootRegistrationInput(deviceId="device-01", bootId="boot-a"))
+        newer = store.ingest(
+            telemetry(sequence=2, deviceTime="2020-01-01T00:00:00Z", value=22.0),
+            "2026-08-12T09:00:01+00:00",
+        )
+        delayed = store.ingest(
+            telemetry(sequence=1, deviceTime="2099-01-01T00:00:00Z", value=99.0),
+            "2026-08-12T09:00:02+00:00",
+        )
+
+        state = store.list_current_states()[0]
+        assert newer.current_changed is True
+        assert delayed.current_changed is False
+        assert state.sequence == 2
+        assert state.value == 22.0
+        assert len(store.list_events(10)) == 2
+    finally:
+        store.close()
+
+
+def test_older_boot_cannot_replace_current_state_from_newer_boot() -> None:
+    store = TelemetryStore(":memory:")
+    try:
+        store.register_boot(BootRegistrationInput(deviceId="device-01", bootId="boot-a"))
+        store.register_boot(BootRegistrationInput(deviceId="device-01", bootId="boot-b"))
+        store.ingest(
+            telemetry(bootId="boot-b", deviceTime="2020-01-01T00:00:00Z", value=22.0),
+            "2026-08-12T09:00:01+00:00",
+        )
+
+        older_boot = store.ingest(
+            telemetry(
+                bootId="boot-a",
+                sequence=99,
+                deviceTime="2099-01-01T00:00:00Z",
+                value=99.0,
+            ),
+            "2026-08-12T09:00:02+00:00",
+        )
+
+        state = store.list_current_states()[0]
+        assert older_boot.current_changed is False
+        assert state.boot_id == "boot-b"
+        assert state.generation == 2
+        assert state.value == 22.0
+        assert len(store.list_events(10)) == 2
+    finally:
+        store.close()
+
+
+def test_event_identity_migration_preserves_existing_audit_rows(tmp_path) -> None:
+    database_path = tmp_path / "gateway.db"
+    connection = sqlite3.connect(database_path)
+    try:
+        migration_001(connection)
+        connection.execute(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO schema_migrations VALUES (1, datetime('now'))"
+        )
+        connection.execute(
+            "INSERT INTO device_boots VALUES (?, ?, ?, datetime('now'))",
+            ("device-01", "boot-a", 1),
+        )
+        connection.execute(
+            """
+            INSERT INTO telemetry_events
+                (device_id, boot_id, generation, sequence, device_time,
+                 received_at, metric, value)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "device-01",
+                "boot-a",
+                1,
+                1,
+                "2026-08-12T09:00:00+00:00",
+                "2026-08-12T09:00:01+00:00",
+                "temperature",
+                21.4,
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    store = TelemetryStore(str(database_path))
+    try:
+        assert len(store.list_events(10)) == 1
+        store.register_boot(BootRegistrationInput(deviceId="device-01", bootId="boot-b"))
+        distinct = store.ingest(
+            telemetry(bootId="boot-b"), "2026-08-12T09:01:01+00:00"
+        )
+        assert distinct.duplicate is False
+        assert len(store.list_events(10)) == 2
     finally:
         store.close()
